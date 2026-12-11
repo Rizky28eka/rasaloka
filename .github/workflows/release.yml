@@ -1,0 +1,95 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Hanya bangun artefak, jangan buat rilis
+        type: boolean
+        default: true
+permissions:
+  contents: write
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.flags.outputs.go }}
+      web: ${{ steps.flags.outputs.web }}
+      flutter: ${{ steps.flags.outputs.flutter }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: flags
+        run: |
+          if test -f backend/go.mod; then echo "go=true" >> "$GITHUB_OUTPUT"; else echo "go=false" >> "$GITHUB_OUTPUT"; fi
+          if test -f web/package.json; then echo "web=true" >> "$GITHUB_OUTPUT"; else echo "web=false" >> "$GITHUB_OUTPUT"; fi
+          if test -f app/pubspec.yaml; then echo "flutter=true" >> "$GITHUB_OUTPUT"; else echo "flutter=false" >> "$GITHUB_OUTPUT"; fi
+  backend:
+    needs: detect
+    if: needs.detect.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: backend/go.mod }
+      - run: go test ./...
+      - run: CGO_ENABLED=0 go build -o ../out/rasaloka-server ./cmd/server
+      - run: tar -czf ../rasaloka-backend-linux-amd64.tar.gz -C ../out rasaloka-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend
+          path: rasaloka-backend-linux-amd64.tar.gz
+          if-no-files-found: error
+  web:
+    needs: detect
+    if: needs.detect.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: web } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: web/package-lock.json }
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: tar -czf ../rasaloka-web.tar.gz .svelte-kit/output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: rasaloka-web.tar.gz
+          if-no-files-found: error
+  app:
+    needs: detect
+    if: needs.detect.outputs.flutter == 'true'
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: app } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable }
+      - run: flutter pub get
+      - run: flutter build apk --debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: app/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+  release:
+    needs: [detect, backend, web, app]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.ref_type == 'tag' && inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+        continue-on-error: true
+      - name: Buat GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
